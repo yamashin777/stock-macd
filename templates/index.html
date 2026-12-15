@@ -1093,9 +1093,14 @@ function linkifyMemo(text) {
 }
 
 // 銘柄の外部サイトURL（日本株→Kabutan、米国株→Yahoo Finance）
+// 日本株（東証 .T／福証 .F／札証 .S／名証 .N）か
+function isJPSymbol(symbol) {
+  return /^\d{3}[0-9A-Z]\.(T|F|S|N)$/.test(symbol || '');
+}
+
 function externalUrl(symbol, ticker) {
-  if (symbol.endsWith('.T')) {
-    return `https://kabutan.jp/stock/?code=${ticker}`;
+  if (isJPSymbol(symbol)) {
+    return `https://kabutan.jp/stock/?code=${symbol.slice(0, -2)}`;
   }
   return `https://finance.yahoo.com/quote/${ticker}`;
 }
@@ -1372,7 +1377,7 @@ function cardHTML(t, d, i) {
   const mini        = miniSVG(d.chart.close, d.chart.histogram, i);
   const displayName = (d.custom_name && d.custom_name.trim()) ? d.custom_name : d.name;
   const memoHtml    = d.memo ? `<div class="card-memo">${linkifyMemo(d.memo)}</div>` : '';
-  const isJP        = d.symbol.endsWith('.T');
+  const isJP        = isJPSymbol(d.symbol);
   const mktClass    = isJP ? ' mkt-jp' : ' mkt-us';
   const sigClass    = d.signal === '買い' ? ' signal-buy' : d.signal === '売り' ? ' signal-sell' : '';
   const extUrl      = externalUrl(d.symbol, d.ticker);
@@ -1711,12 +1716,27 @@ function renderDetail(data) {
 
   panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   drawCharts(data);
-  fetchAiComment();          // パネル表示と同時にAI解説を自動取得
+  if (AI_MANUAL) showAiManualNotice();   // 家計簿から開いたとき(?ai=manual)は、AI解説を自動では取得しない
+  else fetchAiComment();                 // パネル表示と同時にAI解説を自動取得
   fetchNews(data.ticker);    // ニュースも同時に取得
 }
 
 // ── AI解説 ─────────────────────────────────────────────────────────────────
 let _aiRetryTimer = null;
+
+// URLに ?ai=manual が付いているとき(家計簿から開いたとき)は、詳細を開いてもAI解説を自動取得せず、
+// 「↻ 再取得」ボタンを押したときだけ取得する
+const AI_MANUAL = new URLSearchParams(location.search).get('ai') === 'manual';
+
+function showAiManualNotice() {
+  const box = document.getElementById('ai-comment-box');
+  const btn = document.getElementById('btn-ai-fetch');
+  if (!box) return;
+  box.className = 'ai-comment-box';
+  box.textContent = 'AI解説は自動では取得しません。「↻ 再取得」を押すと取得します。';
+  if (btn) { btn.style.display = ''; btn.disabled = false; }
+  _updatePromptTooltip('');
+}
 
 function _updatePromptTooltip(promptText) {
   const el = document.getElementById('ai-prompt-popup-text');
@@ -3005,6 +3025,13 @@ document.addEventListener('DOMContentLoaded', () => {
   // リロード時: URLハッシュからタブを復元
   const initTab = location.hash.replace('#', '');
   if (['signal', 'scan', 'discovery'].includes(initTab)) switchTab(initTab);
+
+  // ?ticker=7974(または 7974.T / AAPL)付きで開くと、その銘柄の詳細を最初から開く(家計簿など、他のアプリからのリンク用)
+  const initTicker = (new URLSearchParams(location.search).get('ticker') || '').trim().toUpperCase().replace(/\.T$/, '');
+  if (/^[0-9A-Z][0-9A-Z.\-]{0,14}$/.test(initTicker)) {
+    selectCard(initTicker);
+    document.getElementById('detail')?.scrollIntoView({ block: 'start' });
+  }
 
   // 発掘スキャンの前回キャッシュをバックグラウンドで先読み（日本株・米国株両方）
   _fetchDiscCache('jp');

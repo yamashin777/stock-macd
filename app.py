@@ -71,6 +71,8 @@ SCAN_STOCKS = [
 ]
 
 STOCK_NAMES = {
+    # 日本株（福証単独上場）
+    '6076.F': 'アメイズ',
     # 日本株
     '7203': 'トヨタ自動車', '6758': 'ソニーグループ', '8306': '三菱UFJ FG',
     '9984': 'ソフトバンクグループ', '7974': '任天堂', '6861': 'キーエンス',
@@ -862,8 +864,21 @@ def enrich_with_metadata(result: dict, profile: str = '', metadata: dict = None)
     return result
 
 
+# 東証以外の国内取引所（福証・札証・名証）。日本の表記「6076@F」を
+# Yahoo Finance の表記「6076.F」に変換する（Yahooの検索は「6076@F.T」を返すこともある）
+_JP_REGIONAL_RE = _re.compile(r'^(\d{3}[0-9A-Z])[@.](F|S|N)(?:\.T)?$')
+_JP_SYMBOL_RE   = _re.compile(r'^\d{3}[0-9A-Z]\.(T|F|S|N)$')
+
+
+def is_jp_symbol(symbol: str) -> bool:
+    return bool(_JP_SYMBOL_RE.match(symbol or ''))
+
+
 def normalize_ticker(ticker: str) -> str:
     t = ticker.strip().upper()
+    m = _JP_REGIONAL_RE.match(t)
+    if m:
+        return f'{m.group(1)}.{m.group(2)}'
     if t.endswith('.T'):
         return t
     if t.isdigit():
@@ -950,7 +965,7 @@ def scan_stock_data(ticker: str) -> dict:
     ).dropna(subset=['Close'])
 
     disp      = display_ticker(symbol)
-    is_jp     = symbol.endswith('.T')
+    is_jp     = is_jp_symbol(symbol)
     currency  = 'JPY' if is_jp else 'USD'
     curr_price = float(hist['Close'].iloc[-1])
     prev_close = float(hist['Close'].iloc[-2]) if len(hist) >= 2 else curr_price
@@ -1103,7 +1118,7 @@ def fetch_stock_data(ticker: str, need_earnings: bool = True) -> dict:
     ).dropna(subset=['Close'])
 
     name = symbol
-    currency = 'JPY' if symbol.endswith('.T') else 'USD'
+    currency = 'JPY' if is_jp_symbol(symbol) else 'USD'
     current_price = float(hist['Close'].iloc[-1])
     prev_close = float(hist['Close'].iloc[-2]) if len(hist) >= 2 else current_price
     sector_yf = ''
@@ -1529,7 +1544,8 @@ def add_to_watchlist():
         return jsonify({'error': 'すでにリストにあります'}), 400
 
     try:
-        h = yf.Ticker(normalize_ticker(disp)).history(period='5d', interval='1d')
+        # 福証・札証など売買の少ない銘柄は数日約定がないこともあるため1ヶ月分で確認する
+        h = yf.Ticker(normalize_ticker(disp)).history(period='1mo', interval='1d')
         if h.empty:
             return jsonify({'error': f'銘柄が見つかりません: {raw}'}), 404
     except Exception as e:
@@ -2426,7 +2442,8 @@ def add_to_scan_list():
         return jsonify({'error': 'すでにスキャンリストに含まれています'}), 400
 
     try:
-        h = yf.Ticker(normalize_ticker(disp)).history(period='5d', interval='1d')
+        # 福証・札証など売買の少ない銘柄は数日約定がないこともあるため1ヶ月分で確認する
+        h = yf.Ticker(normalize_ticker(disp)).history(period='1mo', interval='1d')
         if h.empty:
             return jsonify({'error': f'銘柄が見つかりません: {raw}'}), 404
     except Exception as e:
@@ -2473,7 +2490,7 @@ def search_ticker():
             results.append({
                 'symbol':   symbol,
                 'name':     name,
-                'exchange': 'JPX' if symbol.endswith('.T') else '',
+                'exchange': 'JPX' if is_jp_symbol(symbol) else '',
             })
             if len(results) >= 8:
                 break
