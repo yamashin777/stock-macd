@@ -591,6 +591,15 @@ SUPABASE_URL       = os.environ.get('SUPABASE_URL', '')
 SUPABASE_KEY       = os.environ.get('SUPABASE_KEY', '')
 GEMINI_API_KEY     = os.environ.get('GEMINI_API_KEY', '')
 
+# AI解説に使うモデル（上から順に試す）。終了予定は次のページで確認できる:
+# https://ai.google.dev/gemini-api/docs/deprecations
+# 疎通確認は /api/debug/gemini-test（このリストをそのまま試す）
+GEMINI_MODELS = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-2.5-flash-lite',
+]
+
 # ── マルチプロファイル ヘルパー ──────────────────────────────────────────────
 def _safe_profile(profile: str) -> str:
     """プロファイル名を英数字・_・- に正規化（最大 20 文字）"""
@@ -1708,18 +1717,12 @@ def ai_comment():
                          'fetched_at': datetime.fromtimestamp(cached['ts']).strftime('%Y-%m-%d %H:%M')})
 
     # 利用可能なモデルを順番に試す（404なら次のモデルへ）
-    _GEMINI_MODELS = [
-        'gemini-2.0-flash-lite',   # 無料枠: 1500回/日
-        'gemini-2.0-flash',         # 無料枠: 1500回/日
-        'gemini-2.5-flash',         # 新モデル
-        'gemini-2.5-flash-lite',    # 新モデル（軽量）
-    ]
     payload = {
         'contents': [{'parts': [{'text': prompt}]}],
         'generationConfig': {'maxOutputTokens': 4096, 'temperature': 0.7},
     }
-    last_err = 'モデルが見つかりませんでした'
-    for model in _GEMINI_MODELS:
+    failures = {}  # モデル名 → 失敗理由（HTTPステータス or 文字列）
+    for model in GEMINI_MODELS:
         url = (
             'https://generativelanguage.googleapis.com/v1beta/models/'
             f'{model}:generateContent?key={GEMINI_API_KEY}'
@@ -1731,32 +1734,45 @@ def ai_comment():
 
         if resp.status_code == 200:
             rj = resp.json()
-            candidate = rj['candidates'][0]
-            text = candidate['content']['parts'][0]['text']
+            candidate = (rj.get('candidates') or [{}])[0]
+            parts = (candidate.get('content') or {}).get('parts') or []
+            text = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
             finish = candidate.get('finishReason', '')
-            if finish == 'MAX_TOKENS':
-                print(f'[ai] {ticker} MAX_TOKENS hit (model={model}), trying next model')
-                last_err = f'モデル {model}: MAX_TOKENS'
-                continue  # 次のモデルで再試行
+            if finish == 'MAX_TOKENS' or not text:
+                # 途中で切れた、または本文が空 → 次のモデルで再試行
+                failures[model] = finish or 'EMPTY'
+                print(f'[ai] {ticker} {failures[model]} (model={model}), trying next model')
+                continue
             now_ts = time.time()
             _ai_cache[ticker] = {'text': text, 'ts': now_ts}
             _save_ai_comments(_ai_cache)
-            return jsonify({'comment': text, 'finish_reason': finish, 'prompt_used': prompt,
+            return jsonify({'comment': text, 'finish_reason': finish, 'model': model, 'prompt_used': prompt,
                              'fetched_at': datetime.fromtimestamp(now_ts).strftime('%Y-%m-%d %H:%M')})
         elif resp.status_code in (404, 429, 503):
             # 404=モデル未対応 / 429=制限 / 503=高負荷 → 次のモデルを試す
-            last_err = f'モデル {model}: HTTP {resp.status_code}'
+            failures[model] = resp.status_code
+            print(f'[ai] {ticker} HTTP {resp.status_code} (model={model}): {resp.text[:150]}')
             time.sleep(1 if resp.status_code == 503 else 0.5)
             continue
         else:
             return jsonify({'error': f'Gemini API エラー ({resp.status_code}): {resp.text[:200]}'}), 502
 
-    # 全モデルが失敗 → キャッシュが古くても返す（制限中の保険）
+    # 429/503 が1つでもあれば時間をおけば直る。なければ（404など）モデル指定の見直しが必要
+    limited = any(v in (429, 503) for v in failures.values())
+    all_gone = all(v == 404 for v in failures.values())
+
+    # 全モデルが失敗 → キャッシュが古くても返す（保険）
     stale = _ai_cache.get(ticker)
     if stale:
         return jsonify({'comment': stale['text'], 'cached': True, 'stale': True,
+                         'stale_reason': 'rate_limit' if limited else 'model_error',
                          'fetched_at': datetime.fromtimestamp(stale['ts']).strftime('%Y-%m-%d %H:%M')})
-    return jsonify({'error': 'rate_limit', 'message': 'APIの利用制限に達しました。しばらく時間をおいてから再試行してください。'}), 429
+    if limited:
+        return jsonify({'error': 'rate_limit', 'message': 'APIの利用制限に達しました。しばらく時間をおいてから再試行してください。'}), 429
+    detail = ', '.join(f'{m}: {v}' for m, v in failures.items())
+    message = ('AI解説用のGeminiモデルが提供終了しています。app.py の GEMINI_MODELS を更新してください。'
+               if all_gone else 'AI解説を生成できませんでした。↻ 再取得をお試しください。')
+    return jsonify({'error': 'model_error', 'message': f'{message}（{detail}）'}), 502
 
 
 # 発掘スキャン名前辞書をSTOCK_NAMESにマージ
@@ -2612,9 +2628,8 @@ def debug_gemini_test():
     if not GEMINI_API_KEY:
         return jsonify({'error': 'GEMINI_API_KEY未設定'})
     results = {'key_prefix': GEMINI_API_KEY[:8] + '...', 'models': {}}
-    models = ['gemini-2.0-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash-8b', 'gemini-1.5-flash']
     payload = {'contents': [{'parts': [{'text': 'テスト'}]}], 'generationConfig': {'maxOutputTokens': 10}}
-    for model in models:
+    for model in GEMINI_MODELS:
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}'
         try:
             r = http_requests.post(url, json=payload, timeout=15)
