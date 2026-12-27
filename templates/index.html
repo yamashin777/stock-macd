@@ -846,6 +846,7 @@ a.card-name:hover { color: var(--blue); text-decoration: underline; }
 </nav>
 
 <!-- 注文アラートバナー -->
+<div id="health-alert" style="display:none;margin:6px 12px 0;"></div>
 <div id="order-alerts" style="display:none;margin:6px 12px 0;"></div>
 
 <div class="signal-view hidden" id="signal-view">
@@ -1835,6 +1836,12 @@ async function fetchNews(ticker) {
         <span class="news-title">${titleEl}</span>`;
       list.appendChild(li);
     });
+    if (data.translate_failed) {
+      const li = document.createElement('li');
+      li.className = 'news-item';
+      li.innerHTML = '<span style="font-size:11px;color:#e3b341">⚠ 日本語に翻訳できなかったため、原文のまま表示しています</span>';
+      list.prepend(li);
+    }
     loading.style.display = 'none';
     list.style.display = '';
   } catch(e) {
@@ -3401,6 +3408,21 @@ function monthsAgo(ym) {
   return (now.getFullYear() - y) * 12 + (now.getMonth() + 1 - m);
 }
 
+// ── 外部サービスの点検結果（問題があるときだけ画面上部に表示） ───────────────
+async function loadHealthAlert() {
+  const el = document.getElementById('health-alert');
+  try {
+    const { last, stale } = await (await fetch('/api/health')).json();
+    if (!last) return;
+    const lines = last.checks.filter(c => !c.ok)
+      .map(c => `<b>${escapeHtml(c.name)}</b>: ${c.problems.map(escapeHtml).join('、')}`);
+    if (stale) lines.push('<b>自動点検</b>: 2日以上実行されていません。GitHub Actions が止まっている可能性があります');
+    if (!lines.length) return;
+    el.innerHTML = `<div class="cal-warn" style="margin:0">⚠ 外部サービスに問題があります（最終点検 ${escapeHtml(last.at)}）<br>${lines.join('<br>')}</div>`;
+    el.style.display = '';
+  } catch (e) { /* 点検結果が取れなくても画面の表示は続ける */ }
+}
+
 // ── Googleカレンダー通知状況 ───────────────────────────────────────────────
 let _calStatus = null;
 let _calLoading = false;
@@ -3644,6 +3666,7 @@ function renderSignalView() {
 
 initAutocomplete();
 init();
+loadHealthAlert();
 _loadOrders().then(() => _renderOrderAlerts());
 
 // ── 一番上へ戻るボタン ─────────────────────────────────────────────────────

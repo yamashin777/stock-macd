@@ -1621,24 +1621,102 @@ def update_metadata(ticker):
     return jsonify({'success': True, 'ticker': disp, **entry})
 
 
-def _translate_titles_ja(titles: list[str]) -> list[str]:
-    """Google Translate（無料）でニュースタイトルを日本語に翻訳する"""
-    if not titles:
-        return titles
-    try:
-        from deep_translator import GoogleTranslator
-        translator = GoogleTranslator(source='auto', target='ja')
-        result = []
-        for t in titles:
+# ニュースタイトルの翻訳キャッシュ（原題 → {'ja', 'ts'}）。同じ記事を何度も訳さず無料枠を節約する
+NEWS_TR_FILE  = 'news_translations.json'
+_NEWS_TR_TTL  = 14 * 24 * 3600
+_NEWS_TR_MAX  = 1000
+_news_tr_cache: dict | None = None   # 初回利用時に読み込む
+_news_tr_lock = threading.Lock()
+
+
+def _news_tr_load() -> dict:
+    """翻訳キャッシュを返す（_news_tr_lock を取得してから呼ぶ）"""
+    global _news_tr_cache
+    if _news_tr_cache is None:
+        data = _sb_load('news_translations') if (SUPABASE_URL and SUPABASE_KEY) else None
+        if not isinstance(data, dict):
             try:
-                ja = translator.translate(t)
-                result.append(ja if ja else t)
+                with open(NEWS_TR_FILE, encoding='utf-8') as f:
+                    data = json.load(f)
             except Exception:
-                result.append(t)
-        return result
-    except Exception as e:
-        print(f'[news translate] error: {e}')
-    return titles
+                data = {}
+        _news_tr_cache = data
+    return _news_tr_cache
+
+
+def _news_tr_store(pairs: dict) -> None:
+    """新しい訳をキャッシュに追加し、古いものを除いて保存する"""
+    global _news_tr_cache
+    now = time.time()
+    with _news_tr_lock:
+        cache = {**_news_tr_load(), **{t: {'ja': ja, 'ts': now} for t, ja in pairs.items()}}
+        fresh = [(t, v) for t, v in cache.items() if now - v.get('ts', 0) < _NEWS_TR_TTL]
+        fresh.sort(key=lambda kv: kv[1]['ts'], reverse=True)
+        _news_tr_cache = dict(fresh[:_NEWS_TR_MAX])
+        try:
+            with open(NEWS_TR_FILE, 'w', encoding='utf-8') as f:
+                json.dump(_news_tr_cache, f, ensure_ascii=False)
+        except Exception as e:
+            print(f'[news translate] save error: {e}')
+        if SUPABASE_URL and SUPABASE_KEY:
+            _sb_save('news_translations', _news_tr_cache)
+
+
+def _gemini_translate(titles: list[str]) -> list[str] | None:
+    """タイトルをまとめて1リクエストで訳す。全モデル失敗なら None"""
+    prompt = (
+        '次のJSON配列は英語の株式ニュースの見出しです。各見出しを自然な日本語に訳し、'
+        '同じ順番・同じ件数の文字列のJSON配列だけを返してください。\n'
+        + json.dumps(titles, ensure_ascii=False)
+    )
+    payload = {
+        'contents': [{'parts': [{'text': prompt}]}],
+        'generationConfig': {
+            'maxOutputTokens': 4096, 'temperature': 0.2,
+            'responseMimeType': 'application/json',
+            'responseSchema': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+        },
+    }
+    for model in GEMINI_MODELS:
+        try:
+            r = http_requests.post(
+                f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+                headers={'x-goog-api-key': GEMINI_API_KEY}, json=payload, timeout=12)
+            if r.status_code != 200:
+                print(f'[news translate] {model}: HTTP {r.status_code} {r.text[:150]}')
+                continue
+            parts = r.json()['candidates'][0]['content']['parts']
+            out = json.loads(''.join(p.get('text', '') for p in parts if not p.get('thought')))
+            # 件数が違うと見出しと訳がずれるため使わない
+            if (isinstance(out, list) and len(out) == len(titles)
+                    and all(isinstance(x, str) and x.strip() for x in out)):
+                return [x.strip() for x in out]
+            print(f'[news translate] {model}: 件数または形式が不正')
+        except Exception as e:
+            print(f'[news translate] {model}: {type(e).__name__}')
+    return None
+
+
+def _translate_titles_ja(titles: list[str]) -> tuple[list[str], bool]:
+    """ニュースタイトルを日本語にする。(タイトル一覧, 翻訳に失敗したか) を返す。
+    日本語の見出しはそのまま、失敗した見出しは原文のまま返す。"""
+    def is_english(t):
+        return bool(_re.search(r'[a-zA-Z]{3,}', t)) and not _re.search(r'[ぁ-んァ-ヶ一-龠]', t)
+
+    with _news_tr_lock:
+        cache = _news_tr_load()
+        done = {t: cache[t]['ja'] for t in titles if t in cache}
+    todo = list(dict.fromkeys(t for t in titles if t not in done and is_english(t)))
+    failed = False
+    if todo:
+        ja = _gemini_translate(todo) if GEMINI_API_KEY else None
+        if ja:
+            pairs = dict(zip(todo, ja))
+            done.update(pairs)
+            _news_tr_store(pairs)
+        else:
+            failed = True
+    return [done.get(t, t) for t in titles], failed
 
 
 @app.route('/api/news/<ticker>')
@@ -1664,14 +1742,10 @@ def stock_news(ticker: str):
                 except Exception:
                     pass
             items.append({'title': title, 'url': url, 'date': pub_str, 'publisher': publisher})
-        # 日本語翻訳（8件まとめて1リクエスト）
-        # 英語タイトル（アルファベット主体）の場合のみ翻訳を試みる
-        if items and any(_re.search(r'[a-zA-Z]{3,}', it['title']) for it in items):
-            orig_titles = [it['title'] for it in items]
-            ja_titles = _translate_titles_ja(orig_titles)
-            for it, ja in zip(items, ja_titles):
-                it['title'] = ja
-        return jsonify({'news': items})
+        ja_titles, tr_failed = _translate_titles_ja([it['title'] for it in items])
+        for it, ja in zip(items, ja_titles):
+            it['title'] = ja
+        return jsonify({'news': items, 'translate_failed': tr_failed})
     except Exception as e:
         return jsonify({'news': [], 'error': str(e)})
 
@@ -2823,6 +2897,151 @@ def calendar_notify():
     同じ銘柄×シグナル×月は1回しか登録しないため、何度呼んでも重複しない。"""
     result = run_calendar_notify(_req_profile())
     return jsonify(_sanitize_json(result))
+
+
+# ── 外部サービスの点検 ───────────────────────────────────────────────────────
+# GitHub Actions が毎日 /api/health/check を呼び、問題があればジョブを失敗させて
+# GitHub からメールで知らせる。結果は保存し、画面上部の警告にも使う。
+HEALTH_FILE         = 'health.json'
+_HEALTH_MIN_INTERVAL = 300   # 秒。連続で呼ばれても無料枠を消費しないようにする
+_health_lock        = threading.Lock()
+_health_last: dict | None = None
+
+
+def _is_same_model(requested: str, served: str) -> bool:
+    """応答したモデルが指定どおりか（-001 や -preview-xx などの版番号の違いは許容）"""
+    return bool(_re.match(_re.escape(requested) + r'(-\d+|-preview)*(-\d+)*$', served or requested))
+
+
+def _check_gemini() -> list[str]:
+    """指定モデルの提供終了・別モデルへの転送・全滅を検出する"""
+    if not GEMINI_API_KEY:
+        return ['GEMINI_API_KEY が設定されていません']
+    payload = {'contents': [{'parts': [{'text': 'テスト'}]}], 'generationConfig': {'maxOutputTokens': 10}}
+
+    def probe(model):
+        try:
+            r = http_requests.post(
+                f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+                headers={'x-goog-api-key': GEMINI_API_KEY}, json=payload, timeout=20)
+            served = r.json().get('modelVersion', '') if r.status_code == 200 else ''
+            return model, r.status_code, served
+        except Exception as e:
+            return model, type(e).__name__, ''
+
+    with ThreadPoolExecutor(max_workers=len(GEMINI_MODELS)) as ex:
+        results = list(ex.map(probe, GEMINI_MODELS))
+    problems = []
+    for model, status, served in results:
+        if status == 404:
+            problems.append(f'{model} は提供終了しています')
+        elif status == 200 and not _is_same_model(model, served):
+            problems.append(f'{model} は {served} に自動転送されています（終了予告の可能性）')
+    # 混雑(503)や制限(429)は予備モデルが動いていれば問題としない
+    if not any(status == 200 for _, status, _ in results):
+        problems.append('使えるモデルがありません（' + ', '.join(f'{m}: {st}' for m, st, _ in results) + '）')
+    return problems
+
+
+def _check_translation() -> list[str]:
+    ja = _gemini_translate(['Apple shares rise after strong earnings']) if GEMINI_API_KEY else None
+    if ja and _re.search(r'[ぁ-んァ-ヶ一-龠]', ja[0]):
+        return []
+    return ['ニュースの見出しを日本語に翻訳できません']
+
+
+def _check_prices() -> list[str]:
+    problems = []
+    for label, symbol in (('日本株', '7203.T'), ('米国株', 'AAPL')):
+        try:
+            if yf.Ticker(symbol).history(period='1mo', interval='1d').empty:
+                problems.append(f'{label}の株価を取得できません')
+        except Exception as e:
+            problems.append(f'{label}の株価を取得できません（{type(e).__name__}）')
+    return problems
+
+
+def _check_supabase() -> list[str]:
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        return ['Supabase が設定されていません']
+    r = http_requests.get(f'{SUPABASE_URL}/rest/v1/settings', headers=_sb_headers(),
+                          params={'select': 'key', 'limit': '1'}, timeout=10)
+    return [] if r.status_code == 200 else [f'保存先に接続できません（HTTP {r.status_code}）']
+
+
+def _check_calendar() -> list[str]:
+    if not _gcal_configured():
+        return ['Googleカレンダーが設定されていません']
+    from urllib.parse import quote
+    r = http_requests.get(
+        f'https://www.googleapis.com/calendar/v3/calendars/{quote(GCAL_CALENDAR_ID, safe="")}/events',
+        headers={'Authorization': f'Bearer {_gcal_access_token()}'},
+        params={'maxResults': 1, 'fields': 'accessRole'}, timeout=15)
+    if r.status_code != 200:
+        return [f'Googleカレンダーに接続できません（HTTP {r.status_code}）']
+    if r.json().get('accessRole') in ('none', 'freeBusyReader', 'reader'):
+        return ['Googleカレンダーに書き込む権限がありません']
+    return []
+
+
+def _load_health() -> dict | None:
+    if _health_last:
+        return _health_last
+    if SUPABASE_URL and SUPABASE_KEY:
+        data = _sb_load('health')
+        if isinstance(data, dict):
+            return data
+    try:
+        with open(HEALTH_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def run_health_check() -> dict:
+    global _health_last
+    checks = [('AI解説（Gemini）', _check_gemini), ('ニュース翻訳', _check_translation),
+              ('株価（Yahoo Finance）', _check_prices), ('データ保存（Supabase）', _check_supabase),
+              ('カレンダー登録', _check_calendar)]
+
+    def safe(check):
+        name, fn = check
+        try:
+            problems = fn()
+        except Exception as e:   # 例外の本文にはURLやキーが含まれ得るため型名だけ残す
+            problems = [f'点検中にエラーが発生しました（{type(e).__name__}）']
+        return {'name': name, 'ok': not problems, 'problems': problems}
+
+    with _health_lock:
+        if _health_last and time.time() - _health_last['ts'] < _HEALTH_MIN_INTERVAL:
+            return _health_last
+        with ThreadPoolExecutor(max_workers=len(checks)) as ex:
+            results = list(ex.map(safe, checks))
+        _health_last = {
+            'ok': all(c['ok'] for c in results), 'ts': time.time(),
+            'at': datetime.now(_JST).strftime('%Y-%m-%d %H:%M'), 'checks': results,
+        }
+        if SUPABASE_URL and SUPABASE_KEY:
+            _sb_save('health', _health_last)
+        try:
+            with open(HEALTH_FILE, 'w', encoding='utf-8') as f:
+                json.dump(_health_last, f, ensure_ascii=False)
+        except Exception as e:
+            print(f'[health] save error: {e}')
+        return _health_last
+
+
+@app.route('/api/health/check', methods=['POST'])
+def health_check():
+    """外部サービスを点検して結果を返す（問題があれば ok=false）"""
+    return jsonify(run_health_check())
+
+
+@app.route('/api/health', methods=['GET'])
+def health_status():
+    """前回の点検結果を返す（点検は行わない）"""
+    last = _load_health()
+    return jsonify({'last': last, 'stale': bool(last) and time.time() - last.get('ts', 0) > 48 * 3600})
 
 
 @app.route('/api/calendar/status', methods=['GET'])

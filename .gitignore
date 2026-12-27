@@ -42,5 +42,7 @@ desktop.ini
 # Generated data (local only - use Supabase in production)
 disc_cache.json
 ai_comments.json
+news_translations.json
+health.json
 
 cal_notified*.json
