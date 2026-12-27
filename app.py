@@ -596,8 +596,8 @@ GEMINI_API_KEY     = os.environ.get('GEMINI_API_KEY', '')
 # 疎通確認は /api/debug/gemini-test（このリストをそのまま試す）
 GEMINI_MODELS = [
     'gemini-3.5-flash-lite',
-    'gemini-3.6-flash',
     'gemini-2.5-flash-lite',
+    'gemini-3.6-flash',        # 混雑(503)やタイムアウトが多いため最後
 ]
 
 # ── マルチプロファイル ヘルパー ──────────────────────────────────────────────
@@ -1730,7 +1730,10 @@ def ai_comment():
         try:
             resp = http_requests.post(url, json=payload, timeout=30)
         except Exception as e:
-            return jsonify({'error': f'通信エラー: {e}'}), 502
+            # タイムアウト等 → 次のモデルを試す（URLにAPIキーを含むため例外の本文は出さない）
+            failures[model] = type(e).__name__
+            print(f'[ai] {ticker} {failures[model]} (model={model}), trying next model')
+            continue
 
         if resp.status_code == 200:
             rj = resp.json()
